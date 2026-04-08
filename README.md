@@ -43,16 +43,22 @@ Codex 日常使用里，session 数量一多，就会出现几个典型问题：
 
 ## 安装
 
+私有源地址：
+
+```bash
+https://npm.corp.hetao101.com/
+```
+
 全局安装：
 
 ```bash
-npm install -g @ai-tools/codex-session
+npm install -g @ai-tools/codex-session --registry https://npm.corp.hetao101.com/
 ```
 
 本地开发：
 
 ```bash
-npm install
+npm install --registry https://npm.corp.hetao101.com/
 npm test
 npm run pack:dry-run
 ```
