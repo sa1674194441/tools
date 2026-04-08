@@ -1,0 +1,16 @@
+#!/bin/sh
+
+TARGET=$0
+
+while [ -L "$TARGET" ]; do
+  TARGET_DIR=$(CDPATH= cd -- "$(dirname -- "$TARGET")" && pwd)
+  TARGET=$(readlink "$TARGET")
+
+  case $TARGET in
+    /*) ;;
+    *) TARGET="$TARGET_DIR/$TARGET" ;;
+  esac
+done
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$TARGET")" && pwd)
+exec node "$SCRIPT_DIR/bin/session.js" "$@"

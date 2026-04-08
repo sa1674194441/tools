@@ -1,0 +1,38 @@
+{
+  "name": "codex-session-picker",
+  "version": "0.1.0",
+  "description": "Search and resume Codex sessions from the terminal",
+  "license": "MIT",
+  "type": "commonjs",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "bin": {
+    "session": "./bin/session.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "codex",
+    "cli",
+    "session",
+    "terminal"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "check": "node --check bin/session.js && node --check src/index.js && node --check test/index.test.js",
+    "test": "npm run check && node --test",
+    "pack:dry-run": "npm pack --dry-run",
+    "prepack": "npm test"
+  }
+}
