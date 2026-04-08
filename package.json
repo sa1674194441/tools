@@ -1,5 +1,5 @@
 {
-  "name": "codex-session-picker",
+  "name": "@ai-tools/codex-session",
   "version": "0.1.0",
   "description": "Search and resume Codex sessions from the terminal",
   "license": "MIT",
@@ -15,7 +15,8 @@
     "bin",
     "src",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "image.png"
   ],
   "engines": {
     "node": ">=18.0.0"
@@ -34,5 +35,8 @@
     "test": "npm run check && node --test",
     "pack:dry-run": "npm pack --dry-run",
     "prepack": "npm test"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.10.0"
   }
 }

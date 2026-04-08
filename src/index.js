@@ -1,7 +1,9 @@
-const { execFileSync, spawnSync } = require("node:child_process");
+const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+
+const Database = require("better-sqlite3");
 
 const ANSI = {
   reset: "\x1b[0m",
@@ -16,6 +18,8 @@ const ANSI = {
 };
 
 const DEFAULT_LIMIT = 200;
+const SESSION_FILE_PATTERN =
+  /rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-([0-9a-f-]+)\.jsonl$/i;
 
 function main(argv = process.argv.slice(2), env = process.env) {
   const options = parseArgs(argv);
@@ -26,9 +30,9 @@ function main(argv = process.argv.slice(2), env = process.env) {
     return;
   }
 
-  ensureDatabase(config.dbPath);
+  ensureDataSources(config.dbPath, config.sessionsDir);
 
-  const sessions = loadSessions(options.limit, config.dbPath);
+  const sessions = loadSessions(options.limit, config);
 
   if (options.listOnly || !process.stdout.isTTY || !process.stdin.isTTY) {
     printList(sessions, options.query);
@@ -83,8 +87,11 @@ function parseArgs(argv) {
 }
 
 function resolveConfig(env = process.env) {
+  const dbPath = env.CODEX_SESSION_DB_PATH || path.join(os.homedir(), ".codex", "state_5.sqlite");
+
   return {
-    dbPath: env.CODEX_SESSION_DB_PATH || path.join(os.homedir(), ".codex", "state_5.sqlite"),
+    dbPath,
+    sessionsDir: env.CODEX_SESSION_SESSIONS_DIR || path.join(path.dirname(dbPath), "sessions"),
     codexBin: env.CODEX_SESSION_CODEX_BIN || "codex",
   };
 }
@@ -106,82 +113,394 @@ Examples:
 `);
 }
 
-function ensureDatabase(dbPath) {
-  if (!fs.existsSync(dbPath)) {
-    exitWithError(`找不到 Codex session 数据库: ${dbPath}`);
+function ensureDataSources(dbPath, sessionsDir) {
+  if (fs.existsSync(dbPath) || fs.existsSync(sessionsDir)) {
+    return;
+  }
+
+  exitWithError(`找不到 Codex session 数据源: ${dbPath} 或 ${sessionsDir}`);
+}
+
+function loadSessions(limit, configOrDbPath, maybeSessionsDir) {
+  const config = normalizeLoadConfig(configOrDbPath, maybeSessionsDir);
+
+  if (fs.existsSync(config.dbPath)) {
+    const rows = loadSessionsFromDatabase(limit, config.dbPath);
+
+    if (rows.length > 0) {
+      return rows;
+    }
+  }
+
+  if (fs.existsSync(config.sessionsDir)) {
+    const rows = loadSessionsFromJsonl(limit, config.sessionsDir);
+
+    if (rows.length > 0) {
+      return rows;
+    }
+  }
+
+  exitWithError("没有可用的 Codex session。");
+}
+
+function normalizeLoadConfig(configOrDbPath, maybeSessionsDir) {
+  if (configOrDbPath && typeof configOrDbPath === "object") {
+    return {
+      dbPath: configOrDbPath.dbPath,
+      sessionsDir: configOrDbPath.sessionsDir,
+    };
+  }
+
+  const dbPath = configOrDbPath;
+
+  return {
+    dbPath,
+    sessionsDir: maybeSessionsDir || path.join(path.dirname(dbPath), "sessions"),
+  };
+}
+
+function loadSessionsFromDatabase(limit, dbPath) {
+  let db;
+
+  try {
+    db = new Database(dbPath, {
+      readonly: true,
+      fileMustExist: true,
+    });
+
+    if (!hasTable(db, "threads")) {
+      return [];
+    }
+
+    const columns = getTableColumns(db, "threads");
+    const query = buildSessionQuery(columns);
+
+    if (!query) {
+      return [];
+    }
+
+    return db
+      .prepare(query)
+      .all(limit)
+      .map((row) => normalizeSession(row));
+  } catch {
+    return [];
+  } finally {
+    if (db) {
+      db.close();
+    }
   }
 }
 
-function loadSessions(limit, dbPath) {
-  const query = `
-    SELECT json_object(
-      'id', id,
-      'title', COALESCE(NULLIF(title, ''), NULLIF(first_user_message, ''), id),
-      'model', COALESCE(NULLIF(model, ''), 'unknown'),
-      'description', COALESCE(NULLIF(first_user_message, ''), NULLIF(title, ''), ''),
-      'cwd', cwd,
-      'updated_at', updated_at
-    )
-    FROM threads
-    WHERE archived = 0
-      AND source = 'cli'
-    ORDER BY updated_at DESC, id DESC
-    LIMIT ${Number(limit)};
-  `;
+function hasTable(db, tableName) {
+  const row = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1")
+    .get(tableName);
 
-  let stdout = "";
+  return Boolean(row);
+}
 
-  try {
-    stdout = execFileSync("sqlite3", ["-readonly", dbPath, query], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-  } catch (error) {
-    if (error && error.code === "ENOENT") {
-      exitWithError("缺少 `sqlite3` 命令，无法读取 Codex session。");
-    }
+function getTableColumns(db, tableName) {
+  return new Set(db.prepare(`PRAGMA table_info(${quoteIdentifier(tableName)})`).all().map((row) => row.name));
+}
 
-    const stderr = cleanText(error.stderr || "");
-    exitWithError(stderr || "读取 Codex session 失败。");
+function buildSessionQuery(columns) {
+  if (!columns.has("id") && !columns.has("rollout_path")) {
+    return "";
   }
 
-  const rows = stdout
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => {
-      try {
-        return JSON.parse(line);
-      } catch {
-        return null;
-      }
-    })
-    .filter(Boolean)
-    .map((session) => normalizeSession(session));
+  const idExpr = coalesceText(columns, ["id", "rollout_path"], "''");
+  const titleExpr = coalesceText(columns, ["title", "first_user_message", "agent_nickname"], idExpr);
+  const descriptionExpr = coalesceText(columns, ["first_user_message", "title", "agent_role"], "''");
+  const modelExpr = coalesceText(columns, ["model", "model_provider"], "'unknown'");
+  const cwdExpr = coalesceText(columns, ["cwd"], "''");
+  const rolloutPathExpr = coalesceText(columns, ["rollout_path"], "''");
+  const updatedAtExpr = coalesceNumber(columns, ["updated_at", "created_at"], "0");
+  const whereClauses = [];
 
-  if (rows.length === 0) {
-    exitWithError("没有可用的 Codex session。");
+  if (columns.has("archived")) {
+    whereClauses.push(`COALESCE(${quoteIdentifier("archived")}, 0) = 0`);
+  }
+
+  if (columns.has("source")) {
+    whereClauses.push(
+      `(${quoteIdentifier("source")} = 'cli' OR ${quoteIdentifier("source")} = '' OR ${quoteIdentifier(
+        "source",
+      )} IS NULL)`,
+    );
+  }
+
+  const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(" AND ")}` : "";
+  const orderSql = columns.has("updated_at")
+    ? `${quoteIdentifier("updated_at")} DESC`
+    : columns.has("created_at")
+      ? `${quoteIdentifier("created_at")} DESC`
+      : `${columns.has("id") ? quoteIdentifier("id") : quoteIdentifier("rollout_path")} DESC`;
+
+  return `
+    SELECT
+      ${idExpr} AS id,
+      ${titleExpr} AS title,
+      ${descriptionExpr} AS description,
+      ${modelExpr} AS model,
+      ${cwdExpr} AS cwd,
+      ${rolloutPathExpr} AS rollout_path,
+      ${updatedAtExpr} AS updated_at
+    FROM threads
+    ${whereSql}
+    ORDER BY ${orderSql}
+    LIMIT ?
+  `;
+}
+
+function coalesceText(columns, candidates, fallbackSql) {
+  const expressions = candidates
+    .filter((candidate) => columns.has(candidate))
+    .map((candidate) => `NULLIF(${quoteIdentifier(candidate)}, '')`);
+
+  if (expressions.length === 0) {
+    return fallbackSql;
+  }
+
+  return `COALESCE(${expressions.join(", ")}, ${fallbackSql})`;
+}
+
+function coalesceNumber(columns, candidates, fallbackSql) {
+  const expressions = candidates.filter((candidate) => columns.has(candidate)).map((candidate) => quoteIdentifier(candidate));
+
+  if (expressions.length === 0) {
+    return fallbackSql;
+  }
+
+  return `COALESCE(${expressions.join(", ")}, ${fallbackSql})`;
+}
+
+function quoteIdentifier(value) {
+  return `"${String(value).replace(/"/g, "\"\"")}"`;
+}
+
+function loadSessionsFromJsonl(limit, sessionsDir) {
+  const files = collectSessionFiles(sessionsDir)
+    .sort((left, right) => right.mtimeMs - left.mtimeMs)
+    .slice(0, Math.max(limit * 3, limit));
+
+  const rows = [];
+
+  for (const file of files) {
+    const session = parseSessionFile(file.path, file.mtimeMs);
+
+    if (!session) {
+      continue;
+    }
+
+    rows.push(normalizeSession(session));
+
+    if (rows.length >= limit) {
+      break;
+    }
   }
 
   return rows;
 }
 
+function collectSessionFiles(rootDir) {
+  const stack = [rootDir];
+  const files = [];
+
+  while (stack.length > 0) {
+    const currentDir = stack.pop();
+    const entries = safeReadDir(currentDir);
+
+    for (const entry of entries) {
+      const fullPath = path.join(currentDir, entry.name);
+
+      if (entry.isDirectory()) {
+        stack.push(fullPath);
+        continue;
+      }
+
+      if (!entry.isFile() || !entry.name.endsWith(".jsonl")) {
+        continue;
+      }
+
+      const stat = fs.statSync(fullPath);
+      files.push({
+        path: fullPath,
+        mtimeMs: stat.mtimeMs,
+      });
+    }
+  }
+
+  return files;
+}
+
+function safeReadDir(dirPath) {
+  try {
+    return fs.readdirSync(dirPath, {
+      withFileTypes: true,
+    });
+  } catch {
+    return [];
+  }
+}
+
+function parseSessionFile(filePath, fallbackMtimeMs = Date.now()) {
+  let content = "";
+
+  try {
+    content = fs.readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+
+  const session = {
+    id: extractSessionIdFromFilePath(filePath),
+    title: "",
+    description: "",
+    model: "unknown",
+    cwd: "",
+    rollout_path: filePath,
+    updated_at: Math.floor(fallbackMtimeMs / 1000),
+  };
+
+  for (const line of content.split("\n")) {
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      continue;
+    }
+
+    let record;
+
+    try {
+      record = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+
+    applyJsonlRecord(session, record);
+
+    if (session.id && session.title && session.description && session.model !== "unknown" && session.cwd) {
+      break;
+    }
+  }
+
+  if (!session.id) {
+    return null;
+  }
+
+  return session;
+}
+
+function applyJsonlRecord(session, record) {
+  if (record.type === "session_meta" && record.payload) {
+    if (!session.id && record.payload.id) {
+      session.id = cleanText(record.payload.id);
+    }
+
+    if (!session.cwd && record.payload.cwd) {
+      session.cwd = cleanText(record.payload.cwd);
+    }
+
+    if (record.payload.timestamp) {
+      session.updated_at = parseIsoDateToSeconds(record.payload.timestamp, session.updated_at);
+    }
+  }
+
+  if (record.type === "turn_context" && record.payload) {
+    if (record.payload.model) {
+      session.model = cleanText(record.payload.model);
+    }
+
+    if (!session.cwd && record.payload.cwd) {
+      session.cwd = cleanText(record.payload.cwd);
+    }
+  }
+
+  if (record.type === "response_item" && record.payload && record.payload.type === "message" && record.payload.role === "user") {
+    const text = extractMessageText(record.payload.content);
+
+    if (!text) {
+      return;
+    }
+
+    if (!session.description) {
+      session.description = text;
+    }
+
+    if (!session.title) {
+      session.title = text;
+    }
+  }
+}
+
+function extractMessageText(content) {
+  if (!Array.isArray(content)) {
+    return "";
+  }
+
+  return cleanText(
+    content
+      .map((part) => {
+        if (!part || typeof part !== "object") {
+          return "";
+        }
+
+        if (typeof part.text === "string") {
+          return part.text;
+        }
+
+        if (typeof part.input_text === "string") {
+          return part.input_text;
+        }
+
+        return "";
+      })
+      .join(" "),
+  );
+}
+
+function extractSessionIdFromFilePath(filePath) {
+  const match = String(filePath).match(SESSION_FILE_PATTERN);
+
+  return match ? match[1] : "";
+}
+
+function parseIsoDateToSeconds(value, fallbackValue) {
+  const timestamp = Date.parse(value);
+
+  if (Number.isNaN(timestamp)) {
+    return fallbackValue;
+  }
+
+  return Math.floor(timestamp / 1000);
+}
+
 function normalizeSession(session) {
-  const title = cleanText(session.title) || session.id;
-  const description = cleanText(session.description) || "暂无简介";
+  const rolloutPath = cleanText(session.rollout_path);
+  const rawId = cleanText(session.id);
+  const id =
+    extractSessionIdFromFilePath(rawId) ||
+    rawId ||
+    extractSessionIdFromFilePath(rolloutPath) ||
+    "unknown-session";
+  const title = cleanText(session.title) || cleanText(session.description) || id;
+  const description = cleanText(session.description) || title || "暂无简介";
   const cwd = cleanText(session.cwd);
   const cwdLabel = formatCwd(cwd);
-  const updatedAt = formatDate(session.updated_at);
+  const updatedAtEpoch = Number(session.updated_at) || 0;
+  const updatedAt = formatDate(updatedAtEpoch);
   const model = cleanText(session.model) || "unknown";
 
   return {
-    id: session.id,
+    id,
     title,
     description,
     model,
     cwd,
     cwdLabel,
     updatedAt,
+    updatedAtEpoch,
     haystack: `${title}\n${description}\n${model}\n${cwd}`.toLowerCase(),
   };
 }
@@ -507,15 +826,30 @@ function exitWithError(message) {
 
 module.exports = {
   DEFAULT_LIMIT,
+  applyJsonlRecord,
+  buildSessionQuery,
   cleanText,
   clampScroll,
+  coalesceNumber,
+  coalesceText,
+  collectSessionFiles,
+  extractMessageText,
+  extractSessionIdFromFilePath,
   filterSessions,
   formatCwd,
   formatDate,
+  getTableColumns,
+  hasTable,
   loadSessions,
+  loadSessionsFromDatabase,
+  loadSessionsFromJsonl,
   main,
   normalizeSession,
   parseArgs,
+  parseIsoDateToSeconds,
+  parseSessionFile,
+  quoteIdentifier,
   resolveConfig,
+  safeReadDir,
   truncate,
 };
