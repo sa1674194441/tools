@@ -14,13 +14,13 @@
 ## 安装
 
 ```bash
-npm install -g @ai-tools/codex-session --registry https://npm.corp.hetao101.com/
+npm install -g @ai-tools/codex-session --registry http://npm.corp.hetao101.com/
 ```
 
 本地开发：
 
 ```bash
-npm install
+npm install --registry http://npm.corp.hetao101.com/
 npm test
 ```
 
@@ -32,11 +32,13 @@ session 测试
 session --list
 session --list skill
 session --limit 50
+session --scope all
 ```
 
 交互模式：
 
 - 输入文字筛选
+- `Tab` 切换范围：当前工作区 / 全部工作区
 - `↑` / `↓` 或 `j` / `k` 选择
 - `Enter` 恢复 session
 - `Esc` 退出
@@ -58,6 +60,13 @@ session --limit 50
 CODEX_SESSION_DB_PATH=/custom/state.sqlite session
 CODEX_SESSION_CONFIG_PATH=/custom/config.toml session
 CODEX_SESSION_CODEX_BIN=/custom/bin/codex session
+```
+
+范围筛选：
+
+```bash
+session --scope cwd
+session --scope all
 ```
 
 ## 要求

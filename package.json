@@ -28,7 +28,8 @@
     "terminal"
   ],
   "publishConfig": {
-    "access": "public"
+    "access": "public",
+    "registry": "http://npm.corp.hetao101.com/"
   },
   "scripts": {
     "check": "node --check bin/session.js && node --check src/index.js && node --check test/index.test.js",

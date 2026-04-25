@@ -6,6 +6,7 @@ const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 
 const {
+  applyScopeFilter,
   buildFooterText,
   buildScreenLines,
   cleanText,
@@ -14,11 +15,15 @@ const {
   filterSessions,
   formatCwd,
   formatIndex,
+  formatScopeLabel,
   formatSessionMeta,
   getSessionLocation,
   loadSessionsFromDatabase,
   loadProviderBaseUrls,
+  isSessionInScope,
+  isValidScope,
   normalizeSession,
+  normalizePathForScope,
   parseProviderBaseUrls,
   parseArgs,
   parseTomlString,
@@ -47,7 +52,16 @@ test("parseArgs parses keyword and list mode", () => {
     listOnly: true,
     limit: 20,
     query: "hello world",
+    scope: "cwd",
+    cwd: process.cwd(),
   });
+});
+
+test("parseArgs parses scope", () => {
+  const result = parseArgs(["--scope", "all", "hello"]);
+
+  assert.equal(result.scope, "all");
+  assert.equal(result.query, "hello");
 });
 
 test("resolveConfig uses only local Codex database path", () => {
@@ -118,17 +132,21 @@ test("normalizeSession resolves api base url from provider", () => {
 test("filterSessions searches across title, description, model and cwd", () => {
   const sessions = [
     {
+      cwd: "/workspace/a",
       haystack: "hello intro gpt-5.4 openai https://api.openai.com/v1 ~/a",
     },
     {
+      cwd: "/workspace/b",
       haystack: "other text gpt-5.2 custom https://code.example.com/v1 ~/b",
     },
   ];
 
-  assert.equal(filterSessions(sessions, "hello").length, 1);
-  assert.equal(filterSessions(sessions, "gpt-5.2").length, 1);
-  assert.equal(filterSessions(sessions, "code.example.com").length, 1);
-  assert.equal(filterSessions(sessions, "").length, 2);
+  assert.equal(filterSessions(sessions, "hello", "all", "/workspace/a").length, 1);
+  assert.equal(filterSessions(sessions, "gpt-5.2", "all", "/workspace/a").length, 1);
+  assert.equal(filterSessions(sessions, "code.example.com", "all", "/workspace/a").length, 1);
+  assert.equal(filterSessions(sessions, "", "all", "/workspace/a").length, 2);
+  assert.equal(filterSessions(sessions, "", "cwd", "/workspace/a").length, 1);
+  assert.equal(filterSessions(sessions, "", "all", "/workspace/a").length, 2);
 });
 
 test("parseTomlString handles quoted strings", () => {
@@ -179,6 +197,8 @@ base_url = "https://code.example.com/v1"
 test("format helpers build compact product labels", () => {
   assert.equal(formatIndex(3), "03");
   assert.equal(createRule(5), "------------");
+  assert.equal(formatScopeLabel("all", "/workspace/demo"), "ALL");
+  assert.equal(formatScopeLabel("cwd", "/workspace/demo"), "CWD /workspace/demo");
   assert.equal(
     formatSessionMeta({
       model: "gpt-5.4",
@@ -196,6 +216,43 @@ test("format helpers build compact product labels", () => {
       label: "API",
       value: "https://code.example.com/v1",
     },
+  );
+});
+
+test("scope helpers filter current workspace sessions", () => {
+  assert.equal(isValidScope("cwd"), true);
+  assert.equal(isValidScope("all"), true);
+  assert.equal(isValidScope("other"), false);
+  assert.equal(normalizePathForScope("/workspace/demo/"), "/workspace/demo");
+  assert.equal(
+    isSessionInScope(
+      {
+        cwd: "/workspace/demo/sub",
+      },
+      "/workspace/demo",
+    ),
+    true,
+  );
+  assert.equal(
+    isSessionInScope(
+      {
+        cwd: "/workspace/other",
+      },
+      "/workspace/demo",
+    ),
+    false,
+  );
+  assert.equal(
+    applyScopeFilter(
+      [
+        { cwd: "/workspace/demo" },
+        { cwd: "/workspace/demo/sub" },
+        { cwd: "/workspace/other" },
+      ],
+      "cwd",
+      "/workspace/demo",
+    ).length,
+    2,
   );
 });
 
@@ -225,6 +282,8 @@ test("buildScreenLines renders product style terminal layout", () => {
       listHeight: 2,
     },
     1,
+    "cwd",
+    "/workspace/demo",
   );
 
   const plain = stripAnsi(lines.join("\n"));
@@ -232,6 +291,7 @@ test("buildScreenLines renders product style terminal layout", () => {
   assert.match(plain, /CODEX SESSION CENTER/);
   assert.match(plain, /Desk/);
   assert.match(plain, /Search \[search\]/);
+  assert.match(plain, /Scope CWD \/workspace\/demo/);
   assert.match(plain, /Results 1\/1/);
   assert.match(plain, /> 01 Session A/);
   assert.match(plain, /ACTIVE/);

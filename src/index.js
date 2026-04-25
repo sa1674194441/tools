@@ -21,6 +21,7 @@ const ANSI = {
 
 const DEFAULT_LIMIT = 200;
 const CARD_LINE_COUNT = 5;
+const DEFAULT_SCOPE = "cwd";
 const SESSION_FILE_PATTERN =
   /rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-([0-9a-f-]+)\.jsonl$/i;
 
@@ -38,11 +39,11 @@ function main(argv = process.argv.slice(2), env = process.env) {
   const sessions = loadSessions(options.limit, config);
 
   if (options.listOnly || !process.stdout.isTTY || !process.stdin.isTTY) {
-    printList(sessions, options.query);
+    printList(sessions, options.query, options.scope, options.cwd);
     return;
   }
 
-  openPicker(sessions, options.query, config.codexBin);
+  openPicker(sessions, options.query, config.codexBin, options.scope, options.cwd);
 }
 
 function parseArgs(argv) {
@@ -51,6 +52,8 @@ function parseArgs(argv) {
     listOnly: false,
     limit: DEFAULT_LIMIT,
     query: "",
+    scope: DEFAULT_SCOPE,
+    cwd: process.cwd(),
   };
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -75,6 +78,18 @@ function parseArgs(argv) {
       }
 
       options.limit = value;
+      index += 1;
+      continue;
+    }
+
+    if (arg === "--scope") {
+      const next = argv[index + 1];
+
+      if (!isValidScope(next)) {
+        exitWithError("`--scope` 只支持 `cwd` 或 `all`。");
+      }
+
+      options.scope = next;
       index += 1;
       continue;
     }
@@ -108,11 +123,13 @@ Options:
   -h, --help      显示帮助
   -l, --list      只输出列表，不进入交互模式
   --limit <n>     最多读取多少条 session，默认 ${DEFAULT_LIMIT}
+  --scope <mode>  范围：cwd 或 all，默认 ${DEFAULT_SCOPE}
 
 Examples:
   session
   session 测试
   session --list skill
+  session --scope all
 `);
 }
 
@@ -413,8 +430,8 @@ function normalizeSession(session, providerBaseUrls = {}) {
   };
 }
 
-function printList(sessions, initialQuery) {
-  const filtered = filterSessions(sessions, initialQuery);
+function printList(sessions, initialQuery, scope = DEFAULT_SCOPE, cwd = process.cwd()) {
+  const filtered = filterSessions(sessions, initialQuery, scope, cwd);
 
   if (filtered.length === 0) {
     exitWithError(`没有匹配关键字 "${initialQuery}" 的 session。`);
@@ -432,11 +449,12 @@ function printList(sessions, initialQuery) {
   });
 }
 
-function openPicker(sessions, initialQuery, codexBin) {
+function openPicker(sessions, initialQuery, codexBin, initialScope = DEFAULT_SCOPE, currentCwd = process.cwd()) {
   let query = initialQuery;
+  let scope = initialScope;
   let selectedIndex = 0;
   let scrollOffset = 0;
-  let filtered = filterSessions(sessions, query);
+  let filtered = filterSessions(sessions, query, scope, currentCwd);
   let shuttingDown = false;
 
   const cleanup = () => {
@@ -466,7 +484,7 @@ function openPicker(sessions, initialQuery, codexBin) {
 
     const layout = getLayout();
     scrollOffset = clampScroll(selectedIndex, scrollOffset, filtered.length, layout.listHeight);
-    renderScreen(filtered, query, selectedIndex, scrollOffset, layout, sessions.length);
+    renderScreen(filtered, query, selectedIndex, scrollOffset, layout, sessions.length, scope, currentCwd);
   };
 
   const exitPicker = (code) => {
@@ -502,7 +520,15 @@ function openPicker(sessions, initialQuery, codexBin) {
 
   const updateFilter = (nextQuery) => {
     query = nextQuery;
-    filtered = filterSessions(sessions, query);
+    filtered = filterSessions(sessions, query, scope, currentCwd);
+    selectedIndex = 0;
+    scrollOffset = 0;
+    rerender();
+  };
+
+  const updateScope = (nextScope) => {
+    scope = nextScope;
+    filtered = filterSessions(sessions, query, scope, currentCwd);
     selectedIndex = 0;
     scrollOffset = 0;
     rerender();
@@ -541,6 +567,11 @@ function openPicker(sessions, initialQuery, codexBin) {
       if (query.length > 0) {
         updateFilter(query.slice(0, -1));
       }
+      return;
+    }
+
+    if (chunk === "\t") {
+      updateScope(scope === "cwd" ? "all" : "cwd");
       return;
     }
 
@@ -604,9 +635,11 @@ function openPicker(sessions, initialQuery, codexBin) {
   });
 }
 
-function renderScreen(filtered, query, selectedIndex, scrollOffset, layout, totalCount = filtered.length) {
+function renderScreen(filtered, query, selectedIndex, scrollOffset, layout, totalCount = filtered.length, scope = DEFAULT_SCOPE, currentCwd = process.cwd()) {
   process.stdout.write(ANSI.clearScreen);
-  process.stdout.write(buildScreenLines(filtered, query, selectedIndex, scrollOffset, layout, totalCount).join("\n"));
+  process.stdout.write(
+    buildScreenLines(filtered, query, selectedIndex, scrollOffset, layout, totalCount, scope, currentCwd).join("\n"),
+  );
 }
 
 function getLayout() {
@@ -625,13 +658,23 @@ function getLayout() {
   };
 }
 
-function buildScreenLines(filtered, query, selectedIndex, scrollOffset, layout, totalCount = filtered.length) {
+function buildScreenLines(
+  filtered,
+  query,
+  selectedIndex,
+  scrollOffset,
+  layout,
+  totalCount = filtered.length,
+  scope = DEFAULT_SCOPE,
+  currentCwd = process.cwd(),
+) {
   const lines = [];
   const queryLabel = query ? query : "ALL";
   const visible = filtered.slice(scrollOffset, scrollOffset + layout.listHeight);
   const selectedLabel = filtered.length > 0 ? formatIndex(selectedIndex + 1) : "--";
   const statusLine = [
     `Search [${queryLabel}]`,
+    `Scope ${formatScopeLabel(scope, currentCwd)}`,
     `Results ${filtered.length}/${totalCount}`,
     `Focus ${selectedLabel}`,
   ].join("  |  ");
@@ -639,7 +682,7 @@ function buildScreenLines(filtered, query, selectedIndex, scrollOffset, layout, 
   lines.push(`${ANSI.bold}${ANSI.cyan}CODEX SESSION CENTER${ANSI.reset}${ANSI.gray}  |  ${ANSI.reset}${ANSI.magenta}Desk${ANSI.reset}`);
   lines.push(`${ANSI.dim}${truncate(statusLine, layout.width)}${ANSI.reset}`);
   lines.push(
-    `${ANSI.dim}${truncate("Resume Enter  |  Navigate j/k or arrows  |  Browse PgUp/PgDn  |  Exit Esc", layout.width)}${ANSI.reset}`,
+    `${ANSI.dim}${truncate("Resume Enter  |  Navigate j/k or arrows  |  Scope Tab  |  Browse PgUp/PgDn  |  Exit Esc", layout.width)}${ANSI.reset}`,
   );
   lines.push(`${ANSI.gray}${createRule(layout.width)}${ANSI.reset}`);
 
@@ -710,14 +753,15 @@ function clampScroll(selectedIndex, currentOffset, total, visibleCount) {
   return Math.max(0, Math.min(currentOffset, Math.max(0, total - visibleCount)));
 }
 
-function filterSessions(sessions, query) {
+function filterSessions(sessions, query, scope = DEFAULT_SCOPE, currentCwd = process.cwd()) {
   const normalized = cleanText(query).toLowerCase();
+  const scopedSessions = applyScopeFilter(sessions, scope, currentCwd);
 
   if (!normalized) {
-    return sessions;
+    return scopedSessions;
   }
 
-  return sessions.filter((session) => session.haystack.includes(normalized));
+  return scopedSessions.filter((session) => session.haystack.includes(normalized));
 }
 
 function cleanText(value) {
@@ -740,6 +784,33 @@ function truncate(value, maxLength) {
 
 function createRule(width, character = "-") {
   return character.repeat(Math.max(12, width));
+}
+
+function isValidScope(scope) {
+  return scope === "cwd" || scope === "all";
+}
+
+function applyScopeFilter(sessions, scope = DEFAULT_SCOPE, currentCwd = process.cwd()) {
+  if (scope === "all") {
+    return sessions;
+  }
+
+  return sessions.filter((session) => isSessionInScope(session, currentCwd));
+}
+
+function isSessionInScope(session, currentCwd = process.cwd()) {
+  const normalizedCurrentCwd = normalizePathForScope(currentCwd);
+  const normalizedSessionCwd = normalizePathForScope(session.cwd);
+
+  if (!normalizedCurrentCwd || !normalizedSessionCwd) {
+    return false;
+  }
+
+  return normalizedSessionCwd === normalizedCurrentCwd || normalizedSessionCwd.startsWith(`${normalizedCurrentCwd}/`);
+}
+
+function normalizePathForScope(value) {
+  return String(value || "").replace(/\/+$/u, "");
 }
 
 function formatIndex(index) {
@@ -770,6 +841,14 @@ function getSessionLocation(session) {
     label: "DIR",
     value: session.cwdLabel || "-",
   };
+}
+
+function formatScopeLabel(scope, currentCwd = process.cwd()) {
+  if (scope === "all") {
+    return "ALL";
+  }
+
+  return `CWD ${formatCwd(currentCwd)}`;
 }
 
 function stripAnsi(value) {
@@ -825,19 +904,24 @@ module.exports = {
   coalesceNumber,
   coalesceText,
   createRule,
+  applyScopeFilter,
   extractSessionIdFromFilePath,
   filterSessions,
   formatCwd,
   formatDate,
   formatIndex,
   formatSessionMeta,
+  formatScopeLabel,
   getTableColumns,
   getSessionLocation,
   hasTable,
+  isSessionInScope,
+  isValidScope,
   loadSessions,
   loadSessionsFromDatabase,
   loadProviderBaseUrls,
   main,
+  normalizePathForScope,
   normalizeSession,
   parseArgs,
   parseProviderBaseUrls,
