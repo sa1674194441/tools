@@ -7,7 +7,7 @@
 - 只读取 `~/.codex/state_5.sqlite`，不单独安装数据库
 - 使用 macOS 自带 `sqlite3` 命令，无 Node 原生数据库依赖
 - 按 `updated_at` / `created_at` 时间倒序展示
-- 支持关键字筛选标题、简介、模型和目录
+- 支持关键字筛选标题、简介、模型、接口地址和目录
 - 未命名 session 默认显示 `-`
 - 展示内容保持精简，避免刷屏
 
@@ -48,6 +48,7 @@ session --limit 50
 - 名称：来自 Codex 自命名字段 `agent_nickname`，缺失时显示 `-`
 - 时间：优先 `updated_at`，其次 `created_at`
 - 模型：来自 `model` / `model_provider`
+- 接口地址：来自 `~/.codex/config.toml` 中 `model_providers.<provider>.base_url`
 - 目录：session 工作目录
 - 简介：首条用户消息，内容会自动截断
 
@@ -55,6 +56,7 @@ session --limit 50
 
 ```bash
 CODEX_SESSION_DB_PATH=/custom/state.sqlite session
+CODEX_SESSION_CONFIG_PATH=/custom/config.toml session
 CODEX_SESSION_CODEX_BIN=/custom/bin/codex session
 ```
 
@@ -64,3 +66,4 @@ CODEX_SESSION_CODEX_BIN=/custom/bin/codex session
 - Node.js `>=18`
 - 已安装 `codex`
 - 本机已有 Codex 数据库：`~/.codex/state_5.sqlite`
+- 本机已有 Codex 配置：`~/.codex/config.toml`

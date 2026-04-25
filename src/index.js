@@ -1,4 +1,5 @@
 const { spawnSync } = require("node:child_process");
+const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
@@ -7,6 +8,10 @@ const ANSI = {
   bold: "\x1b[1m",
   dim: "\x1b[2m",
   cyan: "\x1b[36m",
+  green: "\x1b[32m",
+  yellow: "\x1b[33m",
+  magenta: "\x1b[35m",
+  white: "\x1b[37m",
   gray: "\x1b[90m",
   inverse: "\x1b[7m",
   hideCursor: "\x1b[?25l",
@@ -15,6 +20,7 @@ const ANSI = {
 };
 
 const DEFAULT_LIMIT = 200;
+const CARD_LINE_COUNT = 5;
 const SESSION_FILE_PATTERN =
   /rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-([0-9a-f-]+)\.jsonl$/i;
 
@@ -88,6 +94,7 @@ function resolveConfig(env = process.env) {
 
   return {
     dbPath,
+    configPath: env.CODEX_SESSION_CONFIG_PATH || path.join(path.dirname(dbPath), "config.toml"),
     codexBin: env.CODEX_SESSION_CODEX_BIN || "codex",
   };
 }
@@ -119,7 +126,9 @@ function ensureDataSources(dbPath) {
 
 function loadSessions(limit, configOrDbPath) {
   const dbPath = typeof configOrDbPath === "object" ? configOrDbPath.dbPath : configOrDbPath;
-  const rows = loadSessionsFromDatabase(limit, dbPath);
+  const providerBaseUrls =
+    typeof configOrDbPath === "object" ? loadProviderBaseUrls(configOrDbPath.configPath) : {};
+  const rows = loadSessionsFromDatabase(limit, dbPath, providerBaseUrls);
 
   if (rows.length > 0) {
     return rows;
@@ -128,7 +137,7 @@ function loadSessions(limit, configOrDbPath) {
   exitWithError("没有可用的 Codex session。");
 }
 
-function loadSessionsFromDatabase(limit, dbPath) {
+function loadSessionsFromDatabase(limit, dbPath, providerBaseUrls = {}) {
   if (!hasTable(dbPath, "threads")) {
     return [];
   }
@@ -146,7 +155,7 @@ function loadSessionsFromDatabase(limit, dbPath) {
     return [];
   }
 
-  return result.rows.map((row) => normalizeSession(row));
+  return result.rows.map((row) => normalizeSession(row, providerBaseUrls));
 }
 
 function hasTable(dbPath, tableName) {
@@ -176,6 +185,7 @@ function buildSessionQuery(columns) {
   const titleExpr = coalesceText(columns, ["agent_nickname"], "'-'");
   const descriptionExpr = coalesceText(columns, ["first_user_message"], "''");
   const modelExpr = coalesceText(columns, ["model", "model_provider"], "'unknown'");
+  const modelProviderExpr = coalesceText(columns, ["model_provider"], "''");
   const cwdExpr = coalesceText(columns, ["cwd"], "''");
   const rolloutPathExpr = coalesceText(columns, ["rollout_path"], "''");
   const updatedAtExpr = coalesceNumber(columns, ["updated_at", "created_at"], "0");
@@ -202,6 +212,7 @@ function buildSessionQuery(columns) {
       ${titleExpr} AS title,
       ${descriptionExpr} AS description,
       ${modelExpr} AS model,
+      ${modelProviderExpr} AS model_provider,
       ${cwdExpr} AS cwd,
       ${rolloutPathExpr} AS rollout_path,
       ${updatedAtExpr} AS updated_at
@@ -237,6 +248,78 @@ function runSqliteJson(dbPath, sql, parameters = []) {
       rows: [],
     };
   }
+}
+
+function loadProviderBaseUrls(configPath) {
+  if (!configPath) {
+    return {};
+  }
+
+  try {
+    const content = fs.readFileSync(configPath, "utf8");
+    return parseProviderBaseUrls(content);
+  } catch {
+    return {};
+  }
+}
+
+function parseProviderBaseUrls(content) {
+  const providerBaseUrls = {};
+  let currentProvider = "";
+
+  for (const rawLine of String(content || "").split(/\r?\n/u)) {
+    const line = rawLine.trim();
+
+    if (!line || line.startsWith("#")) {
+      continue;
+    }
+
+    const sectionMatch = line.match(/^\[\s*model_providers\.(.+?)\s*\]\s*$/u);
+
+    if (sectionMatch) {
+      currentProvider = stripWrappedQuotes(sectionMatch[1].trim());
+      continue;
+    }
+
+    if (!currentProvider) {
+      continue;
+    }
+
+    const baseUrlMatch = line.match(/^base_url\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*(?:#.*)?$/u);
+
+    if (baseUrlMatch) {
+      providerBaseUrls[currentProvider] = parseTomlString(baseUrlMatch[1]);
+    }
+  }
+
+  return providerBaseUrls;
+}
+
+function stripWrappedQuotes(value) {
+  if (
+    (value.startsWith('"') && value.endsWith('"')) ||
+    (value.startsWith("'") && value.endsWith("'"))
+  ) {
+    return value.slice(1, -1);
+  }
+
+  return value;
+}
+
+function parseTomlString(value) {
+  if (value.startsWith("'") && value.endsWith("'")) {
+    return value.slice(1, -1);
+  }
+
+  if (value.startsWith('"') && value.endsWith('"')) {
+    try {
+      return JSON.parse(value);
+    } catch {
+      return value.slice(1, -1);
+    }
+  }
+
+  return value;
 }
 
 function withBoundParameters(sql, parameters) {
@@ -297,7 +380,7 @@ function parseIsoDateToSeconds(value, fallbackValue) {
   return Math.floor(timestamp / 1000);
 }
 
-function normalizeSession(session) {
+function normalizeSession(session, providerBaseUrls = {}) {
   const rolloutPath = cleanText(session.rollout_path);
   const rawId = cleanText(session.id);
   const id =
@@ -312,17 +395,21 @@ function normalizeSession(session) {
   const updatedAtEpoch = Number(session.updated_at) || 0;
   const updatedAt = formatDate(updatedAtEpoch);
   const model = cleanText(session.model) || "unknown";
+  const modelProvider = cleanText(session.model_provider);
+  const apiBaseUrl = cleanText(providerBaseUrls[modelProvider] || session.api_base_url);
 
   return {
     id,
     title,
     description,
     model,
+    modelProvider,
+    apiBaseUrl,
     cwd,
     cwdLabel,
     updatedAt,
     updatedAtEpoch,
-    haystack: `${title}\n${description}\n${model}\n${cwd}`.toLowerCase(),
+    haystack: `${title}\n${description}\n${model}\n${modelProvider}\n${apiBaseUrl}\n${cwd}`.toLowerCase(),
   };
 }
 
@@ -334,9 +421,14 @@ function printList(sessions, initialQuery) {
   }
 
   filtered.forEach((session, index) => {
-    const intro = session.description ? ` | intro: ${truncate(session.description, 80)}` : "";
-    console.log(`${index + 1}. ${session.title}`);
-    console.log(`   ${session.updatedAt} | ${session.model} | ${session.cwdLabel}${intro}`);
+    const location = getSessionLocation(session);
+    const note = session.description ? ` | 简介 ${truncate(session.description, 64)}` : "";
+    const category = ` | 分类 ${getSessionCategory(session)}`;
+
+    console.log(`[${formatIndex(index + 1)}] ${session.title}`);
+    console.log(`     ${truncate(formatSessionMeta(session), 96)}`);
+    console.log(`     ${truncate(`${location.label} ${location.value}`, 96)}${category}${note}`);
+    console.log("");
   });
 }
 
@@ -513,57 +605,93 @@ function openPicker(sessions, initialQuery, codexBin) {
 }
 
 function renderScreen(filtered, query, selectedIndex, scrollOffset, layout, totalCount = filtered.length) {
-  const lines = [];
-  const queryLabel = query ? query : "全部";
-  const visible = filtered.slice(scrollOffset, scrollOffset + layout.listHeight);
-
-  lines.push(`${ANSI.bold}${ANSI.cyan}Codex Sessions${ANSI.reset}`);
-  lines.push(`${ANSI.dim}筛选: ${queryLabel}${ANSI.reset}`);
-  lines.push(`${ANSI.dim}输入关键字筛选，↑↓/j k 选择，Enter 进入，Esc 退出${ANSI.reset}`);
-  lines.push("");
-
-  if (filtered.length === 0) {
-    lines.push("没有匹配的 session。继续输入关键字，或按 Backspace 删除。");
-  } else {
-    visible.forEach((session, index) => {
-      const absoluteIndex = scrollOffset + index;
-      const prefix = absoluteIndex === selectedIndex ? `${ANSI.inverse}> ` : "  ";
-      const suffix = absoluteIndex === selectedIndex ? ANSI.reset : "";
-      const titleWidth = Math.max(20, layout.width - 6);
-      const metaWidth = Math.max(20, layout.width - 4);
-
-      lines.push(`${prefix}${truncate(session.title, titleWidth)}${suffix}`);
-      lines.push(
-        `${ANSI.gray}  ${session.updatedAt} | ${session.model} | ${truncate(
-          session.cwdLabel,
-          Math.max(12, metaWidth - 28),
-        )}${ANSI.reset}`,
-      );
-      if (session.description) {
-        lines.push(`${ANSI.gray}  ${truncate(session.description, metaWidth - 2)}${ANSI.reset}`);
-      }
-      lines.push("");
-    });
-  }
-
-  lines.push(`${ANSI.dim}已匹配 ${filtered.length} 条，总计 ${totalCount} 条。${ANSI.reset}`);
-
   process.stdout.write(ANSI.clearScreen);
-  process.stdout.write(lines.join("\n"));
+  process.stdout.write(buildScreenLines(filtered, query, selectedIndex, scrollOffset, layout, totalCount).join("\n"));
 }
 
 function getLayout() {
   const width = process.stdout.columns || 100;
   const height = process.stdout.rows || 24;
   const reservedLines = 6;
-  const listHeight = Math.max(1, Math.floor((height - reservedLines) / 4));
+  const listHeight = Math.max(1, Math.floor((height - reservedLines) / CARD_LINE_COUNT));
   const pageStep = Math.max(1, listHeight - 1);
 
   return {
     width,
+    height,
+    cardLineCount: CARD_LINE_COUNT,
     listHeight,
     pageStep,
   };
+}
+
+function buildScreenLines(filtered, query, selectedIndex, scrollOffset, layout, totalCount = filtered.length) {
+  const lines = [];
+  const queryLabel = query ? query : "ALL";
+  const visible = filtered.slice(scrollOffset, scrollOffset + layout.listHeight);
+  const selectedLabel = filtered.length > 0 ? formatIndex(selectedIndex + 1) : "--";
+  const statusLine = [
+    `Search [${queryLabel}]`,
+    `Results ${filtered.length}/${totalCount}`,
+    `Focus ${selectedLabel}`,
+  ].join("  |  ");
+
+  lines.push(`${ANSI.bold}${ANSI.cyan}CODEX SESSION CENTER${ANSI.reset}${ANSI.gray}  |  ${ANSI.reset}${ANSI.magenta}Desk${ANSI.reset}`);
+  lines.push(`${ANSI.dim}${truncate(statusLine, layout.width)}${ANSI.reset}`);
+  lines.push(
+    `${ANSI.dim}${truncate("Resume Enter  |  Navigate j/k or arrows  |  Browse PgUp/PgDn  |  Exit Esc", layout.width)}${ANSI.reset}`,
+  );
+  lines.push(`${ANSI.gray}${createRule(layout.width)}${ANSI.reset}`);
+
+  if (filtered.length === 0) {
+    lines.push(`${ANSI.yellow}NO SESSION MATCHED${ANSI.reset}`);
+    lines.push(`${ANSI.gray}Refine search terms or press Backspace to broaden results.${ANSI.reset}`);
+    lines.push("");
+    lines.push(`${ANSI.gray}${createRule(layout.width)}${ANSI.reset}`);
+  } else {
+    visible.forEach((session, index) => {
+      lines.push(...renderSessionCard(session, scrollOffset + index, selectedIndex, layout));
+    });
+  }
+
+  lines.push(
+    `${ANSI.dim}${truncate(buildFooterText(filtered.length, totalCount, scrollOffset, visible.length), layout.width)}${ANSI.reset}`,
+  );
+
+  return lines;
+}
+
+function renderSessionCard(session, absoluteIndex, selectedIndex, layout) {
+  const isSelected = absoluteIndex === selectedIndex;
+  const location = getSessionLocation(session);
+  const category = getSessionCategory(session);
+  const indexLabel = formatIndex(absoluteIndex + 1);
+  const titlePrefix = isSelected
+    ? `${ANSI.bold}${ANSI.cyan}> ${indexLabel}${ANSI.reset}`
+    : `${ANSI.gray}  ${indexLabel}${ANSI.reset}`;
+  const titleWidth = Math.max(18, layout.width - 7 - indexLabel.length);
+  const detailWidth = Math.max(18, layout.width - 2);
+  const rule = `${isSelected ? ANSI.cyan : ANSI.gray}${createRule(layout.width, isSelected ? "=" : "-")}${ANSI.reset}`;
+  const badge = isSelected ? `${ANSI.green}ACTIVE${ANSI.reset}` : `${ANSI.gray}READY${ANSI.reset}`;
+  const categoryLabel = `${ANSI.magenta}分类 ${category}${ANSI.reset}`;
+  const note = session.description ? `简介 ${session.description}` : "";
+  const tone = isSelected ? ANSI.white : ANSI.gray;
+
+  return [
+    `${titlePrefix} ${isSelected ? ANSI.bold : ""}${truncate(session.title, Math.max(12, titleWidth - 10))}${ANSI.reset}  ${badge}`,
+    `${tone}  ${truncate(formatSessionMeta(session), detailWidth)}${ANSI.reset}`,
+    `${tone}  ${truncate(`${location.label} ${location.value}`, Math.max(12, detailWidth - 16))}${ANSI.reset}  ${categoryLabel}`,
+    note ? `${tone}  ${truncate(note, detailWidth)}${ANSI.reset}` : "",
+    rule,
+  ];
+}
+
+function buildFooterText(filteredCount, totalCount, scrollOffset, visibleCount) {
+  if (filteredCount === 0) {
+    return `0 visible  |  0 matched  |  ${totalCount} total  |  waiting for search`;
+  }
+
+  return `${scrollOffset + 1}-${scrollOffset + visibleCount} visible  |  ${filteredCount} matched  |  ${totalCount} total  |  live session index`;
 }
 
 function clampScroll(selectedIndex, currentOffset, total, visibleCount) {
@@ -608,6 +736,56 @@ function truncate(value, maxLength) {
   return `${value.slice(0, maxLength - 1)}...`;
 }
 
+function createRule(width, character = "-") {
+  return character.repeat(Math.max(12, width));
+}
+
+function formatIndex(index) {
+  return String(index).padStart(2, "0");
+}
+
+function formatSessionMeta(session) {
+  const segments = [`MODEL ${session.model}`];
+
+  if (session.modelProvider) {
+    segments.push(`PROVIDER ${session.modelProvider}`);
+  }
+
+  segments.push(`TIME ${session.updatedAt}`);
+
+  return segments.join("  |  ");
+}
+
+function getSessionLocation(session) {
+  if (session.apiBaseUrl) {
+    return {
+      label: "API",
+      value: session.apiBaseUrl,
+    };
+  }
+
+  return {
+    label: "DIR",
+    value: session.cwdLabel || "-",
+  };
+}
+
+function getSessionCategory(session) {
+  if (session.apiBaseUrl) {
+    return "远端模型";
+  }
+
+  if (session.modelProvider) {
+    return "本地配置";
+  }
+
+  return "默认";
+}
+
+function stripAnsi(value) {
+  return String(value || "").replace(/\x1B\[[0-?]*[ -/]*[@-~]/gu, "");
+}
+
 function formatCwd(cwd) {
   const home = os.homedir();
 
@@ -650,25 +828,37 @@ function exitWithError(message) {
 module.exports = {
   DEFAULT_LIMIT,
   buildSessionQuery,
+  buildFooterText,
+  buildScreenLines,
   cleanText,
   clampScroll,
   coalesceNumber,
   coalesceText,
+  createRule,
   extractSessionIdFromFilePath,
   filterSessions,
   formatCwd,
   formatDate,
+  formatIndex,
+  formatSessionMeta,
+  getSessionCategory,
   getTableColumns,
+  getSessionLocation,
   hasTable,
   loadSessions,
   loadSessionsFromDatabase,
+  loadProviderBaseUrls,
   main,
   normalizeSession,
   parseArgs,
+  parseProviderBaseUrls,
   parseIsoDateToSeconds,
+  parseTomlString,
   quoteIdentifier,
   resolveConfig,
   runSqliteJson,
+  stripAnsi,
+  stripWrappedQuotes,
   toSqlLiteral,
   truncate,
   withBoundParameters,
