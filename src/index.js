@@ -422,12 +422,12 @@ function printList(sessions, initialQuery) {
 
   filtered.forEach((session, index) => {
     const location = getSessionLocation(session);
-    const note = session.description ? ` | 简介 ${truncate(session.description, 64)}` : "";
-    const category = ` | 分类 ${getSessionCategory(session)}`;
+    const directory = ` | DIR ${truncate(session.cwdLabel || "-", 40)}`;
+    const note = session.description ? ` | 简介 ${truncate(session.description, 48)}` : "";
 
     console.log(`[${formatIndex(index + 1)}] ${session.title}`);
     console.log(`     ${truncate(formatSessionMeta(session), 96)}`);
-    console.log(`     ${truncate(`${location.label} ${location.value}`, 96)}${category}${note}`);
+    console.log(`     ${truncate(`${location.label} ${location.value}`, 96)}${directory}${note}`);
     console.log("");
   });
 }
@@ -664,7 +664,6 @@ function buildScreenLines(filtered, query, selectedIndex, scrollOffset, layout, 
 function renderSessionCard(session, absoluteIndex, selectedIndex, layout) {
   const isSelected = absoluteIndex === selectedIndex;
   const location = getSessionLocation(session);
-  const category = getSessionCategory(session);
   const indexLabel = formatIndex(absoluteIndex + 1);
   const titlePrefix = isSelected
     ? `${ANSI.bold}${ANSI.cyan}> ${indexLabel}${ANSI.reset}`
@@ -673,15 +672,18 @@ function renderSessionCard(session, absoluteIndex, selectedIndex, layout) {
   const detailWidth = Math.max(18, layout.width - 2);
   const rule = `${isSelected ? ANSI.cyan : ANSI.gray}${createRule(layout.width, isSelected ? "=" : "-")}${ANSI.reset}`;
   const badge = isSelected ? `${ANSI.green}ACTIVE${ANSI.reset}` : `${ANSI.gray}READY${ANSI.reset}`;
-  const categoryLabel = `${ANSI.magenta}分类 ${category}${ANSI.reset}`;
-  const note = session.description ? `简介 ${session.description}` : "";
+  const directoryLine = session.apiBaseUrl
+    ? `DIR ${session.cwdLabel || "-"}${session.description ? `  |  简介 ${session.description}` : ""}`
+    : session.description
+      ? `简介 ${session.description}`
+      : "";
   const tone = isSelected ? ANSI.white : ANSI.gray;
 
   return [
     `${titlePrefix} ${isSelected ? ANSI.bold : ""}${truncate(session.title, Math.max(12, titleWidth - 10))}${ANSI.reset}  ${badge}`,
     `${tone}  ${truncate(formatSessionMeta(session), detailWidth)}${ANSI.reset}`,
-    `${tone}  ${truncate(`${location.label} ${location.value}`, Math.max(12, detailWidth - 16))}${ANSI.reset}  ${categoryLabel}`,
-    note ? `${tone}  ${truncate(note, detailWidth)}${ANSI.reset}` : "",
+    `${tone}  ${truncate(`${location.label} ${location.value}`, detailWidth)}${ANSI.reset}`,
+    directoryLine ? `${tone}  ${truncate(directoryLine, detailWidth)}${ANSI.reset}` : "",
     rule,
   ];
 }
@@ -770,18 +772,6 @@ function getSessionLocation(session) {
   };
 }
 
-function getSessionCategory(session) {
-  if (session.apiBaseUrl) {
-    return "远端模型";
-  }
-
-  if (session.modelProvider) {
-    return "本地配置";
-  }
-
-  return "默认";
-}
-
 function stripAnsi(value) {
   return String(value || "").replace(/\x1B\[[0-?]*[ -/]*[@-~]/gu, "");
 }
@@ -841,7 +831,6 @@ module.exports = {
   formatDate,
   formatIndex,
   formatSessionMeta,
-  getSessionCategory,
   getTableColumns,
   getSessionLocation,
   hasTable,

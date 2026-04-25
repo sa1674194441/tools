@@ -15,7 +15,6 @@ const {
   formatCwd,
   formatIndex,
   formatSessionMeta,
-  getSessionCategory,
   getSessionLocation,
   loadSessionsFromDatabase,
   loadProviderBaseUrls,
@@ -198,13 +197,6 @@ test("format helpers build compact product labels", () => {
       value: "https://code.example.com/v1",
     },
   );
-  assert.equal(
-    getSessionCategory({
-      apiBaseUrl: "https://code.example.com/v1",
-      modelProvider: "custom",
-    }),
-    "远端模型",
-  );
 });
 
 test("buildFooterText reflects visible range", () => {
@@ -245,7 +237,7 @@ test("buildScreenLines renders product style terminal layout", () => {
   assert.match(plain, /ACTIVE/);
   assert.match(plain, /MODEL gpt-5\.4/);
   assert.match(plain, /API https:\/\/code\.example\.com\/v1/);
-  assert.match(plain, /分类 远端模型/);
+  assert.match(plain, /DIR ~\/workspace\/demo/);
   assert.match(plain, /简介 Fix search UI/);
 });
 
