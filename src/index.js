@@ -1,9 +1,6 @@
 const { spawnSync } = require("node:child_process");
-const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-
-const Database = require("better-sqlite3");
 
 const ANSI = {
   reset: "\x1b[0m",
@@ -30,7 +27,7 @@ function main(argv = process.argv.slice(2), env = process.env) {
     return;
   }
 
-  ensureDataSources(config.dbPath, config.sessionsDir);
+  ensureDataSources(config.dbPath);
 
   const sessions = loadSessions(options.limit, config);
 
@@ -91,7 +88,6 @@ function resolveConfig(env = process.env) {
 
   return {
     dbPath,
-    sessionsDir: env.CODEX_SESSION_SESSIONS_DIR || path.join(path.dirname(dbPath), "sessions"),
     codexBin: env.CODEX_SESSION_CODEX_BIN || "codex",
   };
 }
@@ -113,95 +109,62 @@ Examples:
 `);
 }
 
-function ensureDataSources(dbPath, sessionsDir) {
-  if (fs.existsSync(dbPath) || fs.existsSync(sessionsDir)) {
+function ensureDataSources(dbPath) {
+  if (runSqliteJson(dbPath, "SELECT 1").ok) {
     return;
   }
 
-  exitWithError(`找不到 Codex session 数据源: ${dbPath} 或 ${sessionsDir}`);
+  exitWithError(`找不到可读取的 Codex 数据库: ${dbPath}`);
 }
 
-function loadSessions(limit, configOrDbPath, maybeSessionsDir) {
-  const config = normalizeLoadConfig(configOrDbPath, maybeSessionsDir);
+function loadSessions(limit, configOrDbPath) {
+  const dbPath = typeof configOrDbPath === "object" ? configOrDbPath.dbPath : configOrDbPath;
+  const rows = loadSessionsFromDatabase(limit, dbPath);
 
-  if (fs.existsSync(config.dbPath)) {
-    const rows = loadSessionsFromDatabase(limit, config.dbPath);
-
-    if (rows.length > 0) {
-      return rows;
-    }
-  }
-
-  if (fs.existsSync(config.sessionsDir)) {
-    const rows = loadSessionsFromJsonl(limit, config.sessionsDir);
-
-    if (rows.length > 0) {
-      return rows;
-    }
+  if (rows.length > 0) {
+    return rows;
   }
 
   exitWithError("没有可用的 Codex session。");
 }
 
-function normalizeLoadConfig(configOrDbPath, maybeSessionsDir) {
-  if (configOrDbPath && typeof configOrDbPath === "object") {
-    return {
-      dbPath: configOrDbPath.dbPath,
-      sessionsDir: configOrDbPath.sessionsDir,
-    };
-  }
-
-  const dbPath = configOrDbPath;
-
-  return {
-    dbPath,
-    sessionsDir: maybeSessionsDir || path.join(path.dirname(dbPath), "sessions"),
-  };
-}
-
 function loadSessionsFromDatabase(limit, dbPath) {
-  let db;
-
-  try {
-    db = new Database(dbPath, {
-      readonly: true,
-      fileMustExist: true,
-    });
-
-    if (!hasTable(db, "threads")) {
-      return [];
-    }
-
-    const columns = getTableColumns(db, "threads");
-    const query = buildSessionQuery(columns);
-
-    if (!query) {
-      return [];
-    }
-
-    return db
-      .prepare(query)
-      .all(limit)
-      .map((row) => normalizeSession(row));
-  } catch {
+  if (!hasTable(dbPath, "threads")) {
     return [];
-  } finally {
-    if (db) {
-      db.close();
-    }
   }
+
+  const columns = getTableColumns(dbPath, "threads");
+  const query = buildSessionQuery(columns);
+
+  if (!query) {
+    return [];
+  }
+
+  const result = runSqliteJson(dbPath, query, [limit]);
+
+  if (!result.ok) {
+    return [];
+  }
+
+  return result.rows.map((row) => normalizeSession(row));
 }
 
-function hasTable(db, tableName) {
-  const row = db
-    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1")
-    .get(tableName);
+function hasTable(dbPath, tableName) {
+  const result = runSqliteJson(dbPath, "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1", [
+    tableName,
+  ]);
 
-  return Boolean(row);
+  return result.ok && result.rows.length > 0;
 }
 
-function getTableColumns(db, tableName) {
-  return new Set(db.prepare(`PRAGMA table_info(${quoteIdentifier(tableName)})`).all().map((row) => row.name));
+function getTableColumns(dbPath, tableName) {
+  const result = runSqliteJson(dbPath, `PRAGMA table_info(${quoteIdentifier(tableName)})`);
+
+  if (!result.ok) {
+    return new Set();
+  }
+
+  return new Set(result.rows.map((row) => row.name));
 }
 
 function buildSessionQuery(columns) {
@@ -210,8 +173,8 @@ function buildSessionQuery(columns) {
   }
 
   const idExpr = coalesceText(columns, ["id", "rollout_path"], "''");
-  const titleExpr = coalesceText(columns, ["title", "first_user_message", "agent_nickname"], idExpr);
-  const descriptionExpr = coalesceText(columns, ["first_user_message", "title", "agent_role"], "''");
+  const titleExpr = coalesceText(columns, ["agent_nickname"], "'-'");
+  const descriptionExpr = coalesceText(columns, ["first_user_message"], "''");
   const modelExpr = coalesceText(columns, ["model", "model_provider"], "'unknown'");
   const cwdExpr = coalesceText(columns, ["cwd"], "''");
   const rolloutPathExpr = coalesceText(columns, ["rollout_path"], "''");
@@ -231,11 +194,7 @@ function buildSessionQuery(columns) {
   }
 
   const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(" AND ")}` : "";
-  const orderSql = columns.has("updated_at")
-    ? `${quoteIdentifier("updated_at")} DESC`
-    : columns.has("created_at")
-      ? `${quoteIdentifier("created_at")} DESC`
-      : `${columns.has("id") ? quoteIdentifier("id") : quoteIdentifier("rollout_path")} DESC`;
+  const orderSql = `${updatedAtExpr} DESC`;
 
   return `
     SELECT
@@ -251,6 +210,49 @@ function buildSessionQuery(columns) {
     ORDER BY ${orderSql}
     LIMIT ?
   `;
+}
+
+function runSqliteJson(dbPath, sql, parameters = []) {
+  const args = ["-readonly", "-json", dbPath, withBoundParameters(sql, parameters)];
+  const result = spawnSync("sqlite3", args, {
+    encoding: "utf8",
+    maxBuffer: 10 * 1024 * 1024,
+  });
+
+  if (result.error || result.status !== 0) {
+    return {
+      ok: false,
+      rows: [],
+    };
+  }
+
+  try {
+    return {
+      ok: true,
+      rows: result.stdout.trim() ? JSON.parse(result.stdout) : [],
+    };
+  } catch {
+    return {
+      ok: false,
+      rows: [],
+    };
+  }
+}
+
+function withBoundParameters(sql, parameters) {
+  return parameters.reduce((currentSql, parameter) => currentSql.replace("?", toSqlLiteral(parameter)), sql);
+}
+
+function toSqlLiteral(value) {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return String(value);
+  }
+
+  if (value === null || value === undefined) {
+    return "NULL";
+  }
+
+  return `'${String(value).replace(/'/g, "''")}'`;
 }
 
 function coalesceText(columns, candidates, fallbackSql) {
@@ -279,187 +281,6 @@ function quoteIdentifier(value) {
   return `"${String(value).replace(/"/g, "\"\"")}"`;
 }
 
-function loadSessionsFromJsonl(limit, sessionsDir) {
-  const files = collectSessionFiles(sessionsDir)
-    .sort((left, right) => right.mtimeMs - left.mtimeMs)
-    .slice(0, Math.max(limit * 3, limit));
-
-  const rows = [];
-
-  for (const file of files) {
-    const session = parseSessionFile(file.path, file.mtimeMs);
-
-    if (!session) {
-      continue;
-    }
-
-    rows.push(normalizeSession(session));
-
-    if (rows.length >= limit) {
-      break;
-    }
-  }
-
-  return rows;
-}
-
-function collectSessionFiles(rootDir) {
-  const stack = [rootDir];
-  const files = [];
-
-  while (stack.length > 0) {
-    const currentDir = stack.pop();
-    const entries = safeReadDir(currentDir);
-
-    for (const entry of entries) {
-      const fullPath = path.join(currentDir, entry.name);
-
-      if (entry.isDirectory()) {
-        stack.push(fullPath);
-        continue;
-      }
-
-      if (!entry.isFile() || !entry.name.endsWith(".jsonl")) {
-        continue;
-      }
-
-      const stat = fs.statSync(fullPath);
-      files.push({
-        path: fullPath,
-        mtimeMs: stat.mtimeMs,
-      });
-    }
-  }
-
-  return files;
-}
-
-function safeReadDir(dirPath) {
-  try {
-    return fs.readdirSync(dirPath, {
-      withFileTypes: true,
-    });
-  } catch {
-    return [];
-  }
-}
-
-function parseSessionFile(filePath, fallbackMtimeMs = Date.now()) {
-  let content = "";
-
-  try {
-    content = fs.readFileSync(filePath, "utf8");
-  } catch {
-    return null;
-  }
-
-  const session = {
-    id: extractSessionIdFromFilePath(filePath),
-    title: "",
-    description: "",
-    model: "unknown",
-    cwd: "",
-    rollout_path: filePath,
-    updated_at: Math.floor(fallbackMtimeMs / 1000),
-  };
-
-  for (const line of content.split("\n")) {
-    const trimmed = line.trim();
-
-    if (!trimmed) {
-      continue;
-    }
-
-    let record;
-
-    try {
-      record = JSON.parse(trimmed);
-    } catch {
-      continue;
-    }
-
-    applyJsonlRecord(session, record);
-
-    if (session.id && session.title && session.description && session.model !== "unknown" && session.cwd) {
-      break;
-    }
-  }
-
-  if (!session.id) {
-    return null;
-  }
-
-  return session;
-}
-
-function applyJsonlRecord(session, record) {
-  if (record.type === "session_meta" && record.payload) {
-    if (!session.id && record.payload.id) {
-      session.id = cleanText(record.payload.id);
-    }
-
-    if (!session.cwd && record.payload.cwd) {
-      session.cwd = cleanText(record.payload.cwd);
-    }
-
-    if (record.payload.timestamp) {
-      session.updated_at = parseIsoDateToSeconds(record.payload.timestamp, session.updated_at);
-    }
-  }
-
-  if (record.type === "turn_context" && record.payload) {
-    if (record.payload.model) {
-      session.model = cleanText(record.payload.model);
-    }
-
-    if (!session.cwd && record.payload.cwd) {
-      session.cwd = cleanText(record.payload.cwd);
-    }
-  }
-
-  if (record.type === "response_item" && record.payload && record.payload.type === "message" && record.payload.role === "user") {
-    const text = extractMessageText(record.payload.content);
-
-    if (!text) {
-      return;
-    }
-
-    if (!session.description) {
-      session.description = text;
-    }
-
-    if (!session.title) {
-      session.title = text;
-    }
-  }
-}
-
-function extractMessageText(content) {
-  if (!Array.isArray(content)) {
-    return "";
-  }
-
-  return cleanText(
-    content
-      .map((part) => {
-        if (!part || typeof part !== "object") {
-          return "";
-        }
-
-        if (typeof part.text === "string") {
-          return part.text;
-        }
-
-        if (typeof part.input_text === "string") {
-          return part.input_text;
-        }
-
-        return "";
-      })
-      .join(" "),
-  );
-}
-
 function extractSessionIdFromFilePath(filePath) {
   const match = String(filePath).match(SESSION_FILE_PATTERN);
 
@@ -484,8 +305,8 @@ function normalizeSession(session) {
     rawId ||
     extractSessionIdFromFilePath(rolloutPath) ||
     "unknown-session";
-  const title = cleanText(session.title) || cleanText(session.description) || id;
-  const description = cleanText(session.description) || title || "暂无简介";
+  const title = cleanText(session.title) || "-";
+  const description = cleanText(session.description);
   const cwd = cleanText(session.cwd);
   const cwdLabel = formatCwd(cwd);
   const updatedAtEpoch = Number(session.updated_at) || 0;
@@ -513,9 +334,9 @@ function printList(sessions, initialQuery) {
   }
 
   filtered.forEach((session, index) => {
+    const intro = session.description ? ` | intro: ${truncate(session.description, 80)}` : "";
     console.log(`${index + 1}. ${session.title}`);
-    console.log(`   model: ${session.model} | updated: ${session.updatedAt} | cwd: ${session.cwdLabel}`);
-    console.log(`   intro: ${session.description}`);
+    console.log(`   ${session.updatedAt} | ${session.model} | ${session.cwdLabel}${intro}`);
   });
 }
 
@@ -713,12 +534,14 @@ function renderScreen(filtered, query, selectedIndex, scrollOffset, layout, tota
 
       lines.push(`${prefix}${truncate(session.title, titleWidth)}${suffix}`);
       lines.push(
-        `${ANSI.gray}  模型: ${session.model} | 时间: ${session.updatedAt} | 目录: ${truncate(
+        `${ANSI.gray}  ${session.updatedAt} | ${session.model} | ${truncate(
           session.cwdLabel,
           Math.max(12, metaWidth - 28),
         )}${ANSI.reset}`,
       );
-      lines.push(`${ANSI.gray}  简介: ${truncate(session.description, metaWidth - 5)}${ANSI.reset}`);
+      if (session.description) {
+        lines.push(`${ANSI.gray}  ${truncate(session.description, metaWidth - 2)}${ANSI.reset}`);
+      }
       lines.push("");
     });
   }
@@ -826,14 +649,11 @@ function exitWithError(message) {
 
 module.exports = {
   DEFAULT_LIMIT,
-  applyJsonlRecord,
   buildSessionQuery,
   cleanText,
   clampScroll,
   coalesceNumber,
   coalesceText,
-  collectSessionFiles,
-  extractMessageText,
   extractSessionIdFromFilePath,
   filterSessions,
   formatCwd,
@@ -842,14 +662,14 @@ module.exports = {
   hasTable,
   loadSessions,
   loadSessionsFromDatabase,
-  loadSessionsFromJsonl,
   main,
   normalizeSession,
   parseArgs,
   parseIsoDateToSeconds,
-  parseSessionFile,
   quoteIdentifier,
   resolveConfig,
-  safeReadDir,
+  runSqliteJson,
+  toSqlLiteral,
   truncate,
+  withBoundParameters,
 };

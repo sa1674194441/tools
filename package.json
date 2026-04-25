@@ -35,8 +35,5 @@
     "test": "npm run check && node --test",
     "pack:dry-run": "npm pack --dry-run",
     "prepack": "npm test"
-  },
-  "dependencies": {
-    "better-sqlite3": "^11.10.0"
   }
 }
