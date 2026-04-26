@@ -1,6 +1,6 @@
 {
   "name": "@ai-tools/codex-session",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Search and resume Codex sessions from the terminal",
   "license": "MIT",
   "type": "commonjs",
@@ -29,7 +29,7 @@
   ],
   "publishConfig": {
     "access": "public",
-    "registry": "http://npm.corp.hetao101.com/"
+    "registry": "https://registry.npmjs.org/"
   },
   "scripts": {
     "check": "node --check bin/session.js && node --check src/index.js && node --check test/index.test.js",

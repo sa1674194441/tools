@@ -14,13 +14,13 @@
 ## 安装
 
 ```bash
-npm install -g @ai-tools/codex-session --registry http://npm.corp.hetao101.com/
+npm install -g @ai-tools/codex-session --registry=https://registry.npmjs.org/
 ```
 
 本地开发：
 
 ```bash
-npm install --registry http://npm.corp.hetao101.com/
+npm install --registry=https://registry.npmjs.org/
 npm test
 ```
 
